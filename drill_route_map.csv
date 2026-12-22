@@ -1,0 +1,13 @@
+drill_name,game_route,status,note
+SLANT_ROUTE_LEFT,SLANT,confirmed,
+SPEED_OUT_LEFT,OUT,confirmed,same drill as SPEED_OUT_ROUTE_LEFT under another name (31 WRs)
+SPEED_OUT_ROUTE_LEFT,OUT,confirmed,
+SLOT_SAIL_ROUTE_RIGHT,OUT,checked,breaks at ~13 yds and flattens to ~75 deg like the speed out; a corner climbs at ~45 deg
+CURL_ROUTE_RIGHT,HITCH,confirmed,
+COMEBACK_ROUTE_RIGHT,HITCH,confirmed,deeper than game hitches (~17 vs ~4 yds)
+GO_ROUTE_RIGHT,GO,confirmed,
+RED_ZONE_FADE_RIGHT,GO,confirmed,
+POST_CORNER_ROUTE_LEFT,CORNER,confirmed,
+POST_CORNER_ROUTE_RIGHT,CORNER,confirmed,
+DAGGER_ROUTE_LEFT,IN,checked,deep in: vertical stem then breaks at ~17 yds (game INs break at ~9)
+SLOT_STRIKE_ROUTE_LEFT,,no_game_match,stem ~6 yds then breaks back toward the line (~125 deg); kept for Combine-only change-of-direction features
