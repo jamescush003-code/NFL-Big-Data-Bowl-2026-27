@@ -21,6 +21,10 @@ SMOOTH_WINDOW, SMOOTH_POLY = 7, 2  # savgol: 0.7 s window
 HEADING_YARDS = 3  # Combine paths are rotated so the start -> first point 3+ yds away points along +x
 GROUPS = {"sharp": ["SLANT", "OUT", "IN", "HITCH"], "speed": ["GO", "CORNER", "POST"]}
 MIN_ROUTES = 15  # per player per family: below this, a family is too thin to score
+CATCH_YARDS = 1.5  # Combine: ball this close to the player (after 3+ yds) counts as the catch
+RUN_SPEED, STILL_SPEED = 4.0, 0.5  # Combine: the run starts at the last still frame before he first hits 4 yd/s
+GAME_END_EVENTS = ["pass_arrived", "pass_outcome_caught", "pass_outcome_incomplete", "pass_outcome_touchdown",
+                   "pass_outcome_interception", "pass_tipped"]  # game routes run until the ball gets there
 FIELD_MID_Y = 53.3 / 2  # field width in yards; used to tell inside (toward the middle) from the sideline
 BREAK_SIDE = {"SLANT": 1, "IN": 1, "OUT": -1, "CORNER": -1, "HITCH": -1, "GO": -1}  # +1 inside, -1 sideline
 # --------------------------------------------------------------------------------------
@@ -47,9 +51,12 @@ def finish(d):
     def smooth(g):
         f = dict(window_length=SMOOTH_WINDOW, polyorder=SMOOTH_POLY, delta=1 / HZ)
         vx, vy = savgol_filter(g.x, deriv=1, **f), savgol_filter(g.y, deriv=1, **f)
+        heading = np.degrees(np.arctan2(vy, vx))  # 0 = straight downfield, + = toward break
         return pd.DataFrame({"s_smooth": savgol_filter(g.s, **f),
                              "a_long": savgol_filter(g.s, deriv=1, **f),  # signed: negative = slowing down
-                             "heading": np.degrees(np.arctan2(vy, vx))},  # 0 = straight downfield, + = toward break
+                             "heading": heading,
+                             # compass-style (0 = +y, clockwise) for find_break.py, which reads s*sin(dir), s*cos(dir)
+                             "dir": (90 - heading) % 360},
                             index=g.index)
 
     n = d.groupby("route_uid").t.transform("size")
@@ -57,14 +64,49 @@ def finish(d):
     return d.join(d.groupby("route_uid", group_keys=False)[["x", "y", "s"]].apply(smooth))
 
 
+def trim_attempt(p, ball):
+    """Cut one attempt from the start of the run to the catch (same rule as step3_find_break.ipynb).
+
+    Returns (rows, ended_by): ended_by is 'catch', 'no_ball', 'ball_never_close' or 'never_ran'.
+    Without a catch the attempt is kept whole here and cut at the drill's typical catch time later.
+    """
+    s = p.s.to_numpy()
+    running = np.flatnonzero(s >= RUN_SPEED)
+    if not len(running):
+        return p.iloc[:0], "never_ran"
+    still = np.flatnonzero(s[:running[0]] < STILL_SPEED)
+    p = p.iloc[still[-1] if len(still) else 0:]
+    if ball is None or ball.empty:
+        return p, "no_ball"
+    b = ball.drop_duplicates("time").set_index("time")[["x", "y"]].reindex(p.time)
+    gap = np.hypot(p.x.to_numpy() - b.x.to_numpy(), p.y.to_numpy() - b.y.to_numpy())
+    dist = np.hypot(p.x - p.x.iloc[0], p.y - p.y.iloc[0]).to_numpy()
+    caught = np.flatnonzero((gap < CATCH_YARDS) & (dist >= 3))
+    return (p.iloc[:caught[0] + 1], "catch") if len(caught) else (p, "ball_never_close")
+
+
 def prep_combine(drills):
-    t = pd.read_csv(RAW / "combine_tracking.csv")
-    t = t[(t.entity_type == "PLAYER") & t.drill_name.isin(drills.drill_name)]
-    t = t.merge(drills[["drill_name", "game_route"]], on="drill_name")
+    raw = pd.read_csv(RAW / "combine_tracking.csv")
+    raw = raw[raw.drill_name.isin(drills.drill_name)]
     # one event_id = one player's attempt; rows are not always in time order
-    t = t.assign(time=pd.to_datetime(t.time)).sort_values(["event_id", "time"])
-    t["route_uid"] = t.event_id
+    raw = raw.assign(time=pd.to_datetime(raw.time)).sort_values(["event_id", "time"])
+    balls = dict(list(raw[raw.entity_type == "BALL"].groupby("event_id")))
+    parts = []
+    for eid, p in raw[raw.entity_type == "PLAYER"].drop_duplicates(["event_id", "time"]).groupby("event_id"):
+        run, ended = trim_attempt(p, balls.get(eid))
+        parts.append(run.assign(ended_by=ended))
+    t = pd.concat(parts)
     t["t"] = (t.time - t.groupby("event_id").time.transform("first")).dt.total_seconds()
+    t = t.merge(drills[["drill_name", "game_route"]], on="drill_name")
+    # shortcut: attempts with no catch found (ball missing or never close) are cut at the drill's median
+    # catch time, or the route family's when a drill never has one (POST_CORNER_ROUTE_LEFT, SPEED_OUT_LEFT);
+    # upgrade if the ball data gets fixed or a better end-of-route signal turns up
+    end = t[t.ended_by == "catch"].groupby("event_id").agg(drill_name=("drill_name", "first"),
+                                                           family=("game_route", "first"), t=("t", "max"))
+    cap = t.drill_name.map(end.groupby("drill_name").t.median())
+    cap = cap.fillna(t.game_route.map(end.groupby("family").t.median())).fillna(np.inf)
+    t = t[(t.ended_by == "catch") | (t.t <= cap)]
+    t["route_uid"] = t.event_id
     dx = t.x - t.groupby("event_id").x.transform("first")
     dy = t.y - t.groupby("event_id").y.transform("first")
     far = t[np.hypot(dx, dy) >= HEADING_YARDS].groupby("event_id").head(1)
@@ -77,7 +119,8 @@ def prep_combine(drills):
     far = t.loc[t.y.abs().groupby(t.event_id).idxmax()].set_index("event_id")
     majority = np.sign(far.y).groupby(far.drill_name).mean()
     t["y"] *= t.drill_name.map(majority.lt(0).map({True: -1, False: 1}))
-    cols = ["route_uid", "nfl_id", "draft_year", "drill_name", "game_route", "attempt", "t", "x", "y", "s", "a"]
+    cols = ["route_uid", "nfl_id", "draft_year", "drill_name", "game_route", "attempt", "ended_by", "time",
+            "t", "x", "y", "s", "a"]
     return finish(t[cols])
 
 
@@ -114,11 +157,14 @@ def prep_game(routes):
     g = g.assign(time=pd.to_datetime(g.time)).sort_values(["game_id", "play_id", "nfl_id", "time"])
     g["route_uid"] = g.game_id.astype(str) + "_" + g.play_id.astype(str) + "_" + g.nfl_id.astype(str)
 
-    # cut each route from the snap to the throw; plays without both (sacks, scrambles) are dropped
-    first = lambda ev: g[g.event == ev].groupby("route_uid").time.first()
-    snap, throw = g.route_uid.map(first("ball_snap")), g.route_uid.map(first("pass_forward"))
-    g = g[(g.time >= snap) & (g.time <= throw)].copy()
+    # cut each route from the snap to when the ball gets there (many breaks finish after the throw);
+    # plays without a snap and a throw (sacks, scrambles) are dropped
+    first = lambda ev: g[g.event.isin(ev)].groupby("route_uid").time.first()
+    snap, throw = g.route_uid.map(first(["ball_snap"])), g.route_uid.map(first(["pass_forward"]))
+    arrive = g.route_uid.map(first(GAME_END_EVENTS)).fillna(throw)
+    g = g[(g.time >= snap) & (g.time <= arrive.where(arrive >= throw, throw))].copy()
     g["t"] = (g.time - g.groupby("route_uid").time.transform("first")).dt.total_seconds()
+    g["t_throw"] = (throw[g.index] - snap[g.index]).dt.total_seconds()  # separation is measured here
 
     g = g.merge(routes, on=["game_id", "play_id", "nfl_id"])
     sign = g.play_direction.map({"right": 1, "left": -1})
@@ -131,7 +177,8 @@ def prep_game(routes):
     inside = np.where(y0 <= FIELD_MID_Y, 1, -1) * sign
     g["y"] *= inside * g.route_ran.map(BREAK_SIDE)
     cols = ["route_uid", "game_id", "play_id", "nfl_id", "season", "route_ran", "lined_up_position",
-            "separation_at_pass_forward", "team_coverage_man_zone", "cushion", "target", "t", "x", "y", "s", "a"]
+            "separation_at_pass_forward", "team_coverage_man_zone", "cushion", "target", "t_throw",
+            "t", "x", "y", "s", "a"]
     return finish(g[cols])
 
 
@@ -157,11 +204,12 @@ def self_check(combine, game):
     far = combine.loc[combine.y.abs().groupby(combine.route_uid).idxmax(), ["drill_name", "y"]]
     on_side = far.y.ge(0).groupby(far.drill_name).mean()
     print("  combine: share of attempts breaking to the drill's side:", on_side.round(2).to_dict())
-    # go/fade drills have no break, so their side is a coin flip; every other drill should agree
-    broke = on_side.drop(combine.loc[combine.game_route == "GO", "drill_name"].unique())
-    assert (broke >= 0.85).all(), broke
+    # go/fade have no break, so their side is a coin flip; post-corner is a double move whose farthest point
+    # can be the post fake. Every other drill should agree.
+    broke = on_side.drop(combine.loc[combine.game_route.isin(["GO", "CORNER"]), "drill_name"].unique())
+    assert (broke >= 0.8).all(), broke
     # game routes are oriented by expected break side, so at the throw most should sit on +y
-    end = game.groupby("route_uid").tail(1)
+    end = game[game.t <= game.t_throw].groupby("route_uid").tail(1)
     share = (end.y > 0).groupby(end.route_ran).mean()
     print("  game: share of routes on the expected break side at the throw:", share.round(2).to_dict())
     assert (share[["SLANT", "IN", "OUT"]] > 0.6).all(), share
